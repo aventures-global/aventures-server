@@ -91,8 +91,9 @@ class BookingRepository {
     async update(
         id: string,
         data: Prisma.BookingUpdateInput,
+        db: Prisma.TransactionClient = prisma,
     ) {
-        return prisma.booking.update({
+        return db.booking.update({
             where: { id },
             data,
             include: bookingInclude,

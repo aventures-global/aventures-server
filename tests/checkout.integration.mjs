@@ -32,7 +32,7 @@ Object.assign(stripe.checkout.sessions, {
         await delay(80)
         const id = 'cs_test_' + key
         if (!sessions.has(id)) sessions.set(id, { ...open(id), metadata: params.metadata,
-            mode: 'payment', currency: 'usd', client_reference_id: uid,
+            mode: 'payment', currency: 'usd', client_reference_id: params.metadata.bookingId,
             amount_total: params.line_items[0].price_data.unit_amount })
         if (timeout) { timeout = false; throw Error('response lost') }
         return remote(id)
@@ -58,6 +58,10 @@ if (process.send) {
 } else {
     test('Postgres checkout lifecycle', async t => {
         t.after(() => prisma.$disconnect())
+        await prisma.financeCategory.upsert({
+            where: { type_name: { type: 'INCOME', name: 'Customer payments' } }, update: {},
+            create: { type: 'INCOME', name: 'Customer payments', isSystem: true },
+        })
         await prisma.user.create({ data: { id: uid } })
         await prisma.quotation.create({ data: {
             id: uid, number: uid, title: uid, customerName: 'Test', customerEmail: 'test@example.invalid',
@@ -80,6 +84,9 @@ if (process.send) {
                 client_reference_id: uid, metadata: { bookingId: uid, customerUserId: uid,
                     quotationId: uid, shareId: uid, returnId: row.returnId } })
         })
+        const { financialTests } = await import('./financialFlow.mjs')
+        await financialTests(t, { uid, remote, deliver })
+        keys.length = 0
         const first = remote((await pay()).sessionId)
         await t.test('rapid clicks, concurrent tabs, refresh and reopen reuse one URL', async () => {
             const results = await Promise.all(Array.from({ length: 8 }, pay))

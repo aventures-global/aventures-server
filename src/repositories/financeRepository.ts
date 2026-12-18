@@ -33,8 +33,8 @@ class FinanceRepository {
         })
     }
 
-    async findCategoryById(id: string) {
-        return prisma.financeCategory.findUnique({ where: { id } })
+    async findCategoryById(id: string, db: Prisma.TransactionClient = prisma) {
+        return db.financeCategory.findUnique({ where: { id } })
     }
 
     async findSystemIncomeCategory(db: Prisma.TransactionClient = prisma) {
@@ -100,8 +100,8 @@ class FinanceRepository {
         return { items, total }
     }
 
-    async findEntryById(id: string) {
-        return prisma.financeEntry.findUnique({
+    async findEntryById(id: string, db: Prisma.TransactionClient = prisma) {
+        return db.financeEntry.findUnique({
             where: { id },
             include: financeEntryInclude,
         })

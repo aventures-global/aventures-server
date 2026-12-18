@@ -88,6 +88,7 @@ model StaffInvitation {
 }
 
 model AuditLog {
+  receiptKey    String?  @unique
   id            String   @id @default(cuid())
   actorId       String?
   actor         User?    @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
@@ -515,6 +516,7 @@ model Payment {
   paidAt                   DateTime       @default(now())
   notes                    String?
   reference                String?
+  manualKey                String?        @unique
   stripeCheckoutSessionId  String?        @unique
   stripePaymentIntentId    String?        @unique
   createdById              String?
@@ -595,6 +597,7 @@ model StripeCheckout {
   state          CheckoutState @default(OPEN)
   expiresAt      DateTime?
   requestHash    String?
+  creatingUntil  DateTime?
 
   @@index([bookingId, state])
 }

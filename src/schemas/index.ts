@@ -724,6 +724,7 @@ export const paymentListSchema = z.object({
 })
 
 export const paymentCreateSchema = z.object({
+    idempotencyKey: z.string().uuid().optional(),
     bookingId: z.string().min(1),
     amountCents: z.number().int().positive(),
     method: z.enum(PAYMENT_METHODS),

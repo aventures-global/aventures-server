@@ -5,7 +5,18 @@ import { prisma } from '../lib/prisma.js'
 const actorSelect = { select: { id: true, email: true, firstName: true, lastName: true } } as const
 
 class AuditLogRepository {
+    async hasReceipt(paymentId: string, db: Prisma.TransactionClient) {
+        const current = await db.auditLog.findUnique({ where: { receiptKey: paymentId }, select: { id: true } })
+        if (current) return true
+        // Before receipt keys, only metadata identified the payment.
+        return !!await db.auditLog.findFirst({
+            where: { action: 'payment.created', metadata: { path: ['paymentId'], equals: paymentId } },
+            select: { id: true },
+        })
+    }
+
     async create(entry: {
+        receiptKey?: string
         actorId: string | null
         subjectUserId: string | null
         action: string
@@ -13,6 +24,7 @@ class AuditLogRepository {
     }, db: Prisma.TransactionClient = prisma) {
         return db.auditLog.create({
             data: {
+                receiptKey: entry.receiptKey,
                 actorId: entry.actorId,
                 subjectUserId: entry.subjectUserId,
                 action: entry.action,

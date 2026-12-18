@@ -46,14 +46,14 @@ const db = {
         findUnique: () => store.payment,
         create: ({ data }) => {
             assert.equal(store.payment, null)
-            store.payment = { ...data, id: 'payment', booking: store.booking, customer: null, createdBy: null,
+            store.payment = { ...data, bookingId: data.booking.connect.id, id: 'payment', booking: store.booking, customer: null, createdBy: null,
                 createdAt: new Date(), updatedAt: new Date() }
             return store.payment
         },
     },
     financeCategory: { findFirst: () => ({ id: 'income' }) },
-    financeEntry: { create: ({ data }) => store.income.push(data) },
-    auditLog: { create() {} },
+    financeEntry: { findUnique: () => store.income[0], create: ({ data }) => store.income.push(data) },
+    auditLog: { findUnique: () => null, findFirst: () => ({}), create() {} },
 }
 globalThis.prisma = db
 const { default: service } = await import('../src/services/stripeCheckoutService.ts')

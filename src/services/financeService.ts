@@ -1,3 +1,4 @@
+import { prisma } from '../lib/prisma.js'
 import type { User } from '../generated/prisma/client.js'
 import type { z } from 'zod'
 
@@ -168,109 +169,117 @@ class FinanceService {
     }
 
     async createEntry(actor: Actor, input: z.infer<typeof financeEntryCreateSchema>) {
-        const category = await FinanceRepository.findCategoryById(input.categoryId)
-        if (!category || category.archivedAt) {
-            throw new AppError(400, 'INVALID_CATEGORY', 'Category not found or archived')
-        }
-        if (category.type !== input.type) {
-            throw new AppError(400, 'CATEGORY_TYPE_MISMATCH', 'Category type must match entry type')
-        }
-        if (category.isSystem) {
-            throw new AppError(
-                400,
-                'SYSTEM_CATEGORY',
-                'Customer payments income is created automatically from payments',
-            )
-        }
-
-        const entry = await FinanceRepository.createEntry({
-            type: input.type,
-            category: { connect: { id: category.id } },
-            amountCents: input.amountCents,
-            currency: input.currency,
-            occurredAt: input.occurredAt ? new Date(input.occurredAt) : new Date(),
-            description: input.description,
-            notes: input.notes ?? null,
-            createdBy: { connect: { id: actor.id } },
-        })
-
-        await AuditLogRepository.create({
-            actorId: actor.id,
-            subjectUserId: null,
-            action: 'finance.entry.created',
-            metadata: {
-                entryId: entry.id,
-                type: entry.type,
-                amountCents: entry.amountCents,
-                categoryId: entry.categoryId,
-            },
-        })
-
-        return serializeEntry(entry)
-    }
-
-    async updateEntry(actor: Actor, id: string, input: z.infer<typeof financeEntryUpdateSchema>) {
-        const existing = await FinanceRepository.findEntryById(id)
-        if (!existing) throw new AppError(404, 'NOT_FOUND', 'Finance entry not found')
-        if (existing.voidedAt) throw new AppError(400, 'ENTRY_VOIDED', 'Cannot update a voided entry')
-        if (existing.paymentId) {
-            throw new AppError(400, 'LINKED_PAYMENT', 'Edit the linked payment instead of this auto-posted entry')
-        }
-
-        if (input.categoryId) {
-            const category = await FinanceRepository.findCategoryById(input.categoryId)
+        return prisma.$transaction(async db => {
+            const category = await FinanceRepository.findCategoryById(input.categoryId, db)
             if (!category || category.archivedAt) {
                 throw new AppError(400, 'INVALID_CATEGORY', 'Category not found or archived')
             }
-            if (category.type !== existing.type) {
+            if (category.type !== input.type) {
                 throw new AppError(400, 'CATEGORY_TYPE_MISMATCH', 'Category type must match entry type')
             }
             if (category.isSystem) {
-                throw new AppError(400, 'SYSTEM_CATEGORY', 'Cannot move entries into the system payment category')
+                throw new AppError(
+                    400,
+                    'SYSTEM_CATEGORY',
+                    'Customer payments income is created automatically from payments',
+                )
             }
-        }
 
-        const entry = await FinanceRepository.updateEntry(id, {
-            ...(input.categoryId ? { category: { connect: { id: input.categoryId } } } : {}),
-            ...(input.amountCents !== undefined ? { amountCents: input.amountCents } : {}),
-            ...(input.currency !== undefined ? { currency: input.currency } : {}),
-            ...(input.occurredAt !== undefined ? { occurredAt: new Date(input.occurredAt) } : {}),
-            ...(input.description !== undefined ? { description: input.description } : {}),
-            ...(input.notes !== undefined ? { notes: input.notes } : {}),
+            const entry = await FinanceRepository.createEntry({
+                type: input.type,
+                category: { connect: { id: category.id } },
+                amountCents: input.amountCents,
+                currency: input.currency,
+                occurredAt: input.occurredAt ? new Date(input.occurredAt) : new Date(),
+                description: input.description,
+                notes: input.notes ?? null,
+                createdBy: { connect: { id: actor.id } },
+            }, db)
+
+            await AuditLogRepository.create({
+                actorId: actor.id,
+                subjectUserId: null,
+                action: 'finance.entry.created',
+                metadata: {
+                    entryId: entry.id,
+                    type: entry.type,
+                    amountCents: entry.amountCents,
+                    categoryId: entry.categoryId,
+                },
+            }, db)
+
+            return serializeEntry(entry)
         })
+    }
 
-        await AuditLogRepository.create({
-            actorId: actor.id,
-            subjectUserId: null,
-            action: 'finance.entry.updated',
-            metadata: { entryId: id, changes: input },
+    async updateEntry(actor: Actor, id: string, input: z.infer<typeof financeEntryUpdateSchema>) {
+        return prisma.$transaction(async db => {
+            await db.$queryRaw`SELECT id FROM "FinanceEntry" WHERE id = ${id} FOR UPDATE`
+            const existing = await FinanceRepository.findEntryById(id, db)
+            if (!existing) throw new AppError(404, 'NOT_FOUND', 'Finance entry not found')
+            if (existing.voidedAt) throw new AppError(400, 'ENTRY_VOIDED', 'Cannot update a voided entry')
+            if (existing.paymentId) {
+                throw new AppError(400, 'LINKED_PAYMENT', 'Edit the linked payment instead of this auto-posted entry')
+            }
+
+            if (input.categoryId) {
+                const category = await FinanceRepository.findCategoryById(input.categoryId, db)
+                if (!category || category.archivedAt) {
+                    throw new AppError(400, 'INVALID_CATEGORY', 'Category not found or archived')
+                }
+                if (category.type !== existing.type) {
+                    throw new AppError(400, 'CATEGORY_TYPE_MISMATCH', 'Category type must match entry type')
+                }
+                if (category.isSystem) {
+                    throw new AppError(400, 'SYSTEM_CATEGORY', 'Cannot move entries into the system payment category')
+                }
+            }
+
+            const entry = await FinanceRepository.updateEntry(id, {
+                ...(input.categoryId ? { category: { connect: { id: input.categoryId } } } : {}),
+                ...(input.amountCents !== undefined ? { amountCents: input.amountCents } : {}),
+                ...(input.currency !== undefined ? { currency: input.currency } : {}),
+                ...(input.occurredAt !== undefined ? { occurredAt: new Date(input.occurredAt) } : {}),
+                ...(input.description !== undefined ? { description: input.description } : {}),
+                ...(input.notes !== undefined ? { notes: input.notes } : {}),
+            }, db)
+
+            await AuditLogRepository.create({
+                actorId: actor.id,
+                subjectUserId: null,
+                action: 'finance.entry.updated',
+                metadata: { entryId: id, changes: input },
+            }, db)
+
+            return serializeEntry(entry)
         })
-
-        return serializeEntry(entry)
     }
 
     async voidEntry(actor: Actor, id: string, input: z.infer<typeof financeEntryVoidSchema>) {
-        const existing = await FinanceRepository.findEntryById(id)
-        if (!existing) throw new AppError(404, 'NOT_FOUND', 'Finance entry not found')
-        if (existing.voidedAt) throw new AppError(400, 'ALREADY_VOIDED', 'Entry is already voided')
-        if (existing.paymentId) {
-            throw new AppError(400, 'LINKED_PAYMENT', 'Void the linked payment to reverse this income entry')
-        }
+        return prisma.$transaction(async db => {
+            await db.$queryRaw`SELECT id FROM "FinanceEntry" WHERE id = ${id} FOR UPDATE`
+            const existing = await FinanceRepository.findEntryById(id, db)
+            if (!existing) throw new AppError(404, 'NOT_FOUND', 'Finance entry not found')
+            if (existing.voidedAt) throw new AppError(400, 'ALREADY_VOIDED', 'Entry is already voided')
+            if (existing.paymentId) {
+                throw new AppError(400, 'LINKED_PAYMENT', 'Void the linked payment to reverse this income entry')
+            }
 
-        const entry = await FinanceRepository.updateEntry(id, {
-            voidedAt: new Date(),
-            voidReason: input.reason ?? null,
-            voidedBy: { connect: { id: actor.id } },
+            const entry = await FinanceRepository.updateEntry(id, {
+                voidedAt: new Date(),
+                voidReason: input.reason ?? null,
+                voidedBy: { connect: { id: actor.id } },
+            }, db)
+
+            await AuditLogRepository.create({
+                actorId: actor.id,
+                subjectUserId: null,
+                action: 'finance.entry.voided',
+                metadata: { entryId: id, reason: input.reason ?? null },
+            }, db)
+
+            return serializeEntry(entry)
         })
-
-        await AuditLogRepository.create({
-            actorId: actor.id,
-            subjectUserId: null,
-            action: 'finance.entry.voided',
-            metadata: { entryId: id, reason: input.reason ?? null },
-        })
-
-        return serializeEntry(entry)
     }
 
     async summary(query: z.infer<typeof financeSummarySchema>) {

@@ -1,5 +1,6 @@
 import type { Prisma } from '../generated/prisma/client.js'
-import { invalidateOpen, processing, stripeOptions, withBookingLock } from './checkoutGuard.js'
+import { setTimeout as delay } from 'node:timers/promises'
+import { type CheckoutSnapshot, invalidateOpen, processing, stripeOptions, withBookingLock } from './checkoutGuard.js'
 import { createHash, randomUUID } from 'node:crypto'
 import type Stripe from 'stripe'
 
@@ -112,10 +113,10 @@ class StripeCheckoutService {
         })
 
         // Commit a reservation before the network call. Never persist the raw share token.
-        const decision = await withBookingLock(bookingId, async db => {
+        const decision = await withBookingLock(bookingId, async (db, snapshot) => {
             const live = await db.booking.findUniqueOrThrow({ where: { id: bookingId }, include: { quotation: true } })
             if (live.quotation?.customerUserId !== authUserId) throw new AppError(403, 'FORBIDDEN', 'Quotation owner changed')
-            const open = await this.reconcile(db, bookingId)
+            const open = await this.reconcile(db, snapshot, bookingId)
             if (live.status === 'CANCELLED') return { error: new AppError(400, 'BOOKING_CANCELLED', 'This booking was cancelled') }
             const balance = live.totalCents - await BookingRepository.sumActivePayments(bookingId, db)
             if (balance <= 0) return { error: new AppError(400, 'ALREADY_PAID', 'This booking has no remaining balance') }
@@ -129,7 +130,7 @@ class StripeCheckoutService {
                 if (pending.requestHash === hashToken(JSON.stringify(params)) && pending.expiresAt.getTime() > Date.now() + 1810000) {
                     return { params, balance, returnId: pending.returnId }
                 }
-                await invalidateOpen(db, bookingId)
+                await invalidateOpen(db, snapshot, bookingId)
             }
             const returnId = randomUUID()
             const expiresAt = new Date(Date.now() + 3600000)
@@ -143,7 +144,7 @@ class StripeCheckoutService {
         })
         if (decision.error) throw decision.error
         const { balance, params, returnId } = decision
-        const session = decision.session ?? await withBookingLock(bookingId, async db => {
+        const session = decision.session ?? await this.publish(bookingId, returnId!, params!, async (db, created) => {
             const row = await db.stripeCheckout.findUniqueOrThrow({ where: { returnId } })
             const live = await db.booking.findUniqueOrThrow({ where: { id: bookingId }, include: { quotation: true } })
             if (live.quotationId !== quote.id || live.quotation?.customerUserId !== authUserId ||
@@ -151,22 +152,55 @@ class StripeCheckoutService {
             if (row.state !== 'OPEN' || live.status === 'CANCELLED' || live.currency !== booking.currency ||
                 live.totalCents - await BookingRepository.sumActivePayments(bookingId, db) !== balance ||
                 await db.stripeCheckout.findFirst({ where: { bookingId, state: 'PROCESSING' } })) throw processing()
-            const sessions = getStripe().checkout.sessions
-            if (!row.requestHash) return sessions.retrieve(row.sessionId, {}, stripeOptions)
-            try {
-                const created = await sessions.create(params, { ...stripeOptions, idempotencyKey: returnId })
-                await db.stripeCheckout.update({ where: { returnId }, data: { sessionId: created.id, requestHash: null } })
-                return created
-            } catch {
-                throw new AppError(503, 'STRIPE_ERROR', 'Could not confirm checkout. Please retry.')
+            if (!row.requestHash) {
+                if (row.sessionId !== created.id) throw processing()
+            } else {
+                await db.stripeCheckout.update({ where: { returnId }, data: {
+                    sessionId: created.id, requestHash: null, creatingUntil: null,
+                } })
             }
+            return created
         })
         if (!session.url || session.status !== 'open' || session.expires_at * 1000 <= Date.now()) throw processing()
         return { url: session.url, sessionId: session.id, amountCents: balance,
             amount: formatMoney(balance, booking.currency), currency: booking.currency }
     }
 
-    private async reconcile(db: Prisma.TransactionClient, bookingId: string) {
+    // A short, crash-recoverable lease coalesces concurrent creates across processes.
+    // Stripe's stable idempotency key also covers lost responses and lease expiry.
+    private async publish(bookingId: string, returnId: string, params: Stripe.Checkout.SessionCreateParams,
+        commit: (db: Prisma.TransactionClient, created: Stripe.Checkout.Session) => Promise<Stripe.Checkout.Session>) {
+        const sessions = getStripe().checkout.sessions
+        for (let i = 0; i < 80; i++) {
+            const creatingUntil = new Date(Date.now() + 10000)
+            const claim = await prisma.stripeCheckout.updateMany({
+                where: { returnId, state: 'OPEN', requestHash: { not: null },
+                    OR: [{ creatingUntil: null }, { creatingUntil: { lt: new Date() } }] },
+                data: { creatingUntil },
+            })
+            if (!claim.count) {
+                const row = await prisma.stripeCheckout.findUniqueOrThrow({ where: { returnId } })
+                if (row.state !== 'OPEN') throw processing()
+                if (!row.requestHash) {
+                    const current = await sessions.retrieve(row.sessionId, {}, stripeOptions)
+                    return withBookingLock(bookingId, db => commit(db, current))
+                }
+                await delay(100)
+                continue
+            }
+            try {
+                const created = await sessions.create(params, { ...stripeOptions, idempotencyKey: returnId })
+                return await withBookingLock(bookingId, db => commit(db, created))
+            } catch (error) {
+                await prisma.stripeCheckout.updateMany({ where: { returnId, creatingUntil }, data: { creatingUntil: null } })
+                if (error instanceof AppError) throw error
+                throw new AppError(503, 'STRIPE_ERROR', 'Could not confirm checkout. Please retry.')
+            }
+        }
+        throw processing()
+    }
+
+    private async reconcile(db: Prisma.TransactionClient, snapshot: CheckoutSnapshot, bookingId: string) {
         const booking = await db.booking.findUniqueOrThrow({ where: { id: bookingId }, include: { quotation: true } })
         await db.stripeCheckout.updateMany({
             where: { bookingId, state: 'OPEN', requestHash: { not: null }, expiresAt: { lte: new Date() } },
@@ -180,7 +214,7 @@ class StripeCheckoutService {
         let processingPayment = false
         let activeIntentSession: string | undefined
         for (const row of attempts) {
-            const current = await getStripe().checkout.sessions.retrieve(row.sessionId, { expand: ['payment_intent'] }, stripeOptions)
+            const current = snapshot.read(row.sessionId)
             if (!row.expiresAt && current.expires_at) {
                 await db.stripeCheckout.update({ where: { sessionId: row.sessionId },
                     data: { expiresAt: new Date(current.expires_at * 1000) } })
@@ -208,7 +242,7 @@ class StripeCheckoutService {
         const remaining = booking.totalCents - await BookingRepository.sumActivePayments(bookingId, db)
         if (booking.status === 'CANCELLED' || remaining <= 0 || session?.amount_total !== remaining) session = undefined
         if (attempts.length || remaining <= 0 || booking.status === 'CANCELLED') {
-            await invalidateOpen(db, bookingId, processingPayment ? activeIntentSession : session?.id)
+            await invalidateOpen(db, snapshot, bookingId, processingPayment ? activeIntentSession : session?.id)
         }
         return { session, processing: processingPayment }
     }
@@ -239,13 +273,13 @@ class StripeCheckoutService {
         const recorded = await withBookingLock(bookingId, db => this.applySession(db, session, event.type))
         // Commit the receipt even if a competing session cannot yet be expired.
         if (recorded === 'PROCESSING') {
-            await withBookingLock(bookingId, async db => {
+            await withBookingLock(bookingId, async (db, snapshot) => {
                 if (await db.stripeCheckout.findFirst({ where: { bookingId, state: 'PROCESSING' } })) {
-                    await invalidateOpen(db, bookingId)
+                    await invalidateOpen(db, snapshot, bookingId)
                 }
             })
         } else if (recorded === 'PAID') {
-            await withBookingLock(bookingId, db => this.reconcile(db, bookingId))
+            await withBookingLock(bookingId, (db, snapshot) => this.reconcile(db, snapshot, bookingId))
         }
         return { received: true, handled: true }
     }
@@ -298,8 +332,7 @@ class StripeCheckoutService {
 
         // Track delayed payments from sessions issued before return IDs existed.
         if (attempt) {
-            if (attempt.state === state) return
-            await db.stripeCheckout.update({ where: { sessionId }, data: { state } })
+            if (attempt.state !== state) await db.stripeCheckout.update({ where: { sessionId }, data: { state } })
         }
         if (!attempt && state === 'PROCESSING') {
             await db.stripeCheckout.create({ data: {
@@ -312,8 +345,6 @@ class StripeCheckoutService {
 
         const paymentIntent = paymentIntentId(session)
         if (!paymentIntent) throw new AppError(400, 'STRIPE_METADATA', 'Missing payment intent')
-        if (await db.payment.findUnique({ where: { stripeCheckoutSessionId: sessionId } })) return
-        if (await db.payment.findUnique({ where: { stripePaymentIntentId: paymentIntent } })) return
 
         // Adaptive Pricing reports local presentation separately from the ledger total.
         const local = session.presentment_details
@@ -343,7 +374,7 @@ class StripeCheckoutService {
             ))`
         for (const { bookingId } of rows) {
             try {
-                await withBookingLock(bookingId, db => this.reconcile(db, bookingId))
+                await withBookingLock(bookingId, (db, snapshot) => this.reconcile(db, snapshot, bookingId))
             } catch {
                 console.error('Checkout reconciliation failed for booking', bookingId)
             }

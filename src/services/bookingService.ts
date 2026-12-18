@@ -1,3 +1,4 @@
+import { withBookingLock } from './checkoutGuard.js'
 import type { BookingPaymentStatus, User } from '../generated/prisma/client.js'
 import type { z } from 'zod'
 
@@ -126,29 +127,31 @@ class BookingService {
     }
 
     async update(actor: Actor, id: string, input: z.infer<typeof bookingUpdateSchema>) {
-        const existing = await BookingRepository.findById(id)
-        if (!existing) throw new AppError(404, 'NOT_FOUND', 'Booking not found')
+        return withBookingLock(id, async db => {
+            const existing = await BookingRepository.findById(id, db)
+            if (!existing) throw new AppError(404, 'NOT_FOUND', 'Booking not found')
 
-        const booking = await BookingRepository.update(id, {
-            ...(input.dueAt !== undefined
-                ? { dueAt: input.dueAt === null ? null : new Date(input.dueAt) }
-                : {}),
-            ...(input.notes !== undefined ? { notes: input.notes } : {}),
+            const booking = await BookingRepository.update(id, {
+                ...(input.dueAt !== undefined
+                    ? { dueAt: input.dueAt === null ? null : new Date(input.dueAt) }
+                    : {}),
+                ...(input.notes !== undefined ? { notes: input.notes } : {}),
+            }, db)
+
+            if (input.dueAt !== undefined) {
+                await AuditLogRepository.create({
+                    actorId: actor.id,
+                    subjectUserId: existing.customerUserId,
+                    action: 'booking.due_updated',
+                    metadata: { bookingId: id, dueAt: input.dueAt },
+                }, db)
+            }
+
+            return {
+                ...serializeBookingBase(booking),
+                payments: booking.payments.map(serializePaymentRow),
+            }
         })
-
-        if (input.dueAt !== undefined) {
-            await AuditLogRepository.create({
-                actorId: actor.id,
-                subjectUserId: existing.customerUserId,
-                action: 'booking.due_updated',
-                metadata: { bookingId: id, dueAt: input.dueAt },
-            })
-        }
-
-        return {
-            ...serializeBookingBase(booking),
-            payments: booking.payments.map(serializePaymentRow),
-        }
     }
 }
 

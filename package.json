@@ -5,6 +5,8 @@
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
+    "payments:reconcile": "tsx scripts/reconcile-payments.ts",
+    "test:payments": "node --import tsx --test tests/stripe.test.mjs tests/checkout.integration.mjs",
     "dev": "tsx watch src/index.ts",
     "build": "prisma generate && tsc",
     "start": "node dist/index.js",
