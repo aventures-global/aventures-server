@@ -169,8 +169,8 @@ class PaymentRepository {
         })
     }
 
-    async update(id: string, data: Prisma.PaymentUpdateInput) {
-        return prisma.payment.update({
+    async update(id: string, data: Prisma.PaymentUpdateInput, db: Prisma.TransactionClient = prisma) {
+        return db.payment.update({
             where: { id },
             data,
             include: paymentInclude,

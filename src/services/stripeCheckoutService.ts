@@ -1,3 +1,5 @@
+import type { Prisma } from '../generated/prisma/client.js'
+import { invalidateOpen, processing, stripeOptions, withBookingLock } from './checkoutGuard.js'
 import { createHash, randomUUID } from 'node:crypto'
 import type Stripe from 'stripe'
 
@@ -70,81 +72,145 @@ class StripeCheckoutService {
                 'Online payment is not available for this quotation yet',
             )
         }
-        if (booking.status === 'CANCELLED') {
-            throw new AppError(400, 'BOOKING_CANCELLED', 'This booking was cancelled')
-        }
-
-        // Refresh paid state from active payments in case booking.paidCents is stale.
-        const paidCents = await BookingRepository.sumActivePayments(booking.id)
-        const remainingCents = Math.max(0, booking.totalCents - paidCents)
-        if (remainingCents <= 0) {
-            throw new AppError(400, 'ALREADY_PAID', 'This booking has no remaining balance')
-        }
-
         const origin = clientOrigin()
         const returnToken = encodeURIComponent(token)
-        const stripe = getStripe()
         const preferredCurrency = user.preferredCurrency === 'PHP' ? 'PHP' : 'USD'
         const bookingCurrency = booking.currency.toUpperCase()
         // Adaptive Pricing keeps the ledger in USD and lets Stripe present a local currency (e.g. PHP).
         const enableAdaptivePricing = preferredCurrency === 'PHP' && bookingCurrency === 'USD'
 
-        const returnId = randomUUID()
-        let session: Stripe.Checkout.Session
-        try {
-            session = await stripe.checkout.sessions.create({
-                mode: 'payment',
-                client_reference_id: booking.id,
-                customer_email: user.email ?? undefined,
-                line_items: [
-                    {
-                        quantity: 1,
-                        price_data: {
-                            currency: booking.currency.toLowerCase(),
-                            unit_amount: remainingCents,
-                            product_data: {
-                                name: booking.title,
-                                description: quote.number ? `Quotation ${quote.number}` : undefined,
-                            },
+        const bookingId = booking.id
+        const prepare = (remainingCents: number, returnId: string, expiresAt: Date): Stripe.Checkout.SessionCreateParams => ({
+            expires_at: Math.floor(expiresAt.getTime() / 1000),
+            mode: 'payment',
+            client_reference_id: booking.id,
+            customer_email: user.email ?? undefined,
+            line_items: [
+                {
+                    quantity: 1,
+                    price_data: {
+                        currency: booking.currency.toLowerCase(),
+                        unit_amount: remainingCents,
+                        product_data: {
+                            name: booking.title,
+                            description: quote.number ? `Quotation ${quote.number}` : undefined,
                         },
                     },
-                ],
-                adaptive_pricing: { enabled: enableAdaptivePricing },
-                metadata: {
-                    bookingId: booking.id,
-                    customerUserId: authUserId,
-                    quotationId: quote.id,
-                    shareId: share.id,
-                    preferredCurrency,
-                    returnId,
                 },
-                success_url: `${origin}/payments/complete?session_id={CHECKOUT_SESSION_ID}&token=${returnToken}`,
-                cancel_url: `${origin}/payments/complete?cancel_id=${returnId}&token=${returnToken}`,
-            })
-        } catch (err) {
-            const message = err instanceof Error ? err.message : 'Unable to start Stripe Checkout'
-            throw new AppError(400, 'STRIPE_ERROR', message)
-        }
-
-        if (!session.url) {
-            throw new AppError(500, 'STRIPE_ERROR', 'Stripe did not return a checkout URL')
-        }
-
-        await prisma.stripeCheckout.create({
-            data: {
-                sessionId: session.id, returnId, customerUserId: authUserId,
-                bookingId: booking.id, quotationId: quote.id, shareId: share.id,
-                amountCents: remainingCents, currency: bookingCurrency,
+            ],
+            adaptive_pricing: { enabled: enableAdaptivePricing },
+            metadata: {
+                bookingId: booking.id,
+                customerUserId: authUserId,
+                quotationId: quote.id,
+                shareId: share.id,
+                preferredCurrency,
+                returnId,
             },
+            success_url: `${origin}/payments/complete?session_id={CHECKOUT_SESSION_ID}&token=${returnToken}`,
+            cancel_url: `${origin}/payments/complete?cancel_id=${returnId}&token=${returnToken}`,
         })
 
-        return {
-            url: session.url,
-            sessionId: session.id,
-            amountCents: remainingCents,
-            amount: formatMoney(remainingCents, booking.currency),
-            currency: booking.currency,
+        // Commit a reservation before the network call. Never persist the raw share token.
+        const decision = await withBookingLock(bookingId, async db => {
+            const live = await db.booking.findUniqueOrThrow({ where: { id: bookingId }, include: { quotation: true } })
+            if (live.quotation?.customerUserId !== authUserId) throw new AppError(403, 'FORBIDDEN', 'Quotation owner changed')
+            const open = await this.reconcile(db, bookingId)
+            if (live.status === 'CANCELLED') return { error: new AppError(400, 'BOOKING_CANCELLED', 'This booking was cancelled') }
+            const balance = live.totalCents - await BookingRepository.sumActivePayments(bookingId, db)
+            if (balance <= 0) return { error: new AppError(400, 'ALREADY_PAID', 'This booking has no remaining balance') }
+            if (open.processing) return { error: processing() }
+            if (live.currency !== booking.currency || live.quotationId !== quote.id ||
+                (live.customerUserId && live.customerUserId !== authUserId)) throw processing()
+            if (open.session) return { session: open.session, balance }
+            const pending = await db.stripeCheckout.findFirst({ where: { bookingId, state: 'OPEN', requestHash: { not: null } } })
+            if (pending?.expiresAt) {
+                const params = prepare(balance, pending.returnId, pending.expiresAt)
+                if (pending.requestHash === hashToken(JSON.stringify(params)) && pending.expiresAt.getTime() > Date.now() + 1810000) {
+                    return { params, balance, returnId: pending.returnId }
+                }
+                await invalidateOpen(db, bookingId)
+            }
+            const returnId = randomUUID()
+            const expiresAt = new Date(Date.now() + 3600000)
+            const params = prepare(balance, returnId, expiresAt)
+            await db.stripeCheckout.create({ data: {
+                sessionId: returnId, returnId, customerUserId: authUserId, bookingId,
+                quotationId: quote.id, shareId: share.id, currency: bookingCurrency,
+                amountCents: balance, expiresAt, requestHash: hashToken(JSON.stringify(params)),
+            } })
+            return { params, balance, returnId }
+        })
+        if (decision.error) throw decision.error
+        const { balance, params, returnId } = decision
+        const session = decision.session ?? await withBookingLock(bookingId, async db => {
+            const row = await db.stripeCheckout.findUniqueOrThrow({ where: { returnId } })
+            const live = await db.booking.findUniqueOrThrow({ where: { id: bookingId }, include: { quotation: true } })
+            if (live.quotationId !== quote.id || live.quotation?.customerUserId !== authUserId ||
+                (live.customerUserId && live.customerUserId !== authUserId)) throw processing()
+            if (row.state !== 'OPEN' || live.status === 'CANCELLED' || live.currency !== booking.currency ||
+                live.totalCents - await BookingRepository.sumActivePayments(bookingId, db) !== balance ||
+                await db.stripeCheckout.findFirst({ where: { bookingId, state: 'PROCESSING' } })) throw processing()
+            const sessions = getStripe().checkout.sessions
+            if (!row.requestHash) return sessions.retrieve(row.sessionId, {}, stripeOptions)
+            try {
+                const created = await sessions.create(params, { ...stripeOptions, idempotencyKey: returnId })
+                await db.stripeCheckout.update({ where: { returnId }, data: { sessionId: created.id, requestHash: null } })
+                return created
+            } catch {
+                throw new AppError(503, 'STRIPE_ERROR', 'Could not confirm checkout. Please retry.')
+            }
+        })
+        if (!session.url || session.status !== 'open' || session.expires_at * 1000 <= Date.now()) throw processing()
+        return { url: session.url, sessionId: session.id, amountCents: balance,
+            amount: formatMoney(balance, booking.currency), currency: booking.currency }
+    }
+
+    private async reconcile(db: Prisma.TransactionClient, bookingId: string) {
+        const booking = await db.booking.findUniqueOrThrow({ where: { id: bookingId }, include: { quotation: true } })
+        await db.stripeCheckout.updateMany({
+            where: { bookingId, state: 'OPEN', requestHash: { not: null }, expiresAt: { lte: new Date() } },
+            data: { state: 'EXPIRED' },
+        })
+        const attempts = await db.stripeCheckout.findMany({
+            where: { bookingId, state: { in: ['OPEN', 'PROCESSING'] }, requestHash: null },
+            orderBy: { sessionId: 'asc' },
+        })
+        let session: Stripe.Checkout.Session | undefined
+        let processingPayment = false
+        let activeIntentSession: string | undefined
+        for (const row of attempts) {
+            const current = await getStripe().checkout.sessions.retrieve(row.sessionId, { expand: ['payment_intent'] }, stripeOptions)
+            if (!row.expiresAt && current.expires_at) {
+                await db.stripeCheckout.update({ where: { sessionId: row.sessionId },
+                    data: { expiresAt: new Date(current.expires_at * 1000) } })
+            }
+            if (current.status === 'open' && row.state === 'OPEN') {
+                const intent = current.payment_intent
+                if (intent && typeof intent !== 'string' && ['processing','succeeded','requires_capture'].includes(intent.status)) {
+                    activeIntentSession = current.id
+                    processingPayment = true
+                    continue
+                }
+                if (!session && current.amount_total === row.amountCents && current.url && current.expires_at * 1000 > Date.now() &&
+                    row.currency === booking.currency.toUpperCase() && row.quotationId === booking.quotationId &&
+                    row.customerUserId === booking.quotation?.customerUserId &&
+                    (!booking.customerUserId || booking.customerUserId === row.customerUserId)) session = current
+                continue
+            }
+            const pi = current.payment_intent
+            const failed = pi && typeof pi !== 'string' && (pi.status === 'canceled' ||
+                (pi.status === 'requires_payment_method' && pi.last_payment_error))
+            await this.applySession(db, current, failed && current.payment_status !== 'paid'
+                ? 'checkout.session.async_payment_failed' : 'checkout.session.completed')
+            if (!failed && current.status !== 'expired' && current.payment_status !== 'paid') processingPayment = true
         }
+        const remaining = booking.totalCents - await BookingRepository.sumActivePayments(bookingId, db)
+        if (booking.status === 'CANCELLED' || remaining <= 0 || session?.amount_total !== remaining) session = undefined
+        if (attempts.length || remaining <= 0 || booking.status === 'CANCELLED') {
+            await invalidateOpen(db, bookingId, processingPayment ? activeIntentSession : session?.id)
+        }
+        return { session, processing: processingPayment }
     }
 
     async handleWebhookEvent(rawBody: Buffer, signature: string | undefined) {
@@ -168,6 +234,23 @@ class StripeCheckoutService {
         }
 
         const session = event.data.object
+        const bookingId = session.metadata?.bookingId
+        if (!bookingId) throw new AppError(400, 'STRIPE_METADATA', 'Missing booking')
+        const recorded = await withBookingLock(bookingId, db => this.applySession(db, session, event.type))
+        // Commit the receipt even if a competing session cannot yet be expired.
+        if (recorded === 'PROCESSING') {
+            await withBookingLock(bookingId, async db => {
+                if (await db.stripeCheckout.findFirst({ where: { bookingId, state: 'PROCESSING' } })) {
+                    await invalidateOpen(db, bookingId)
+                }
+            })
+        } else if (recorded === 'PAID') {
+            await withBookingLock(bookingId, db => this.reconcile(db, bookingId))
+        }
+        return { received: true, handled: true }
+    }
+
+    private async applySession(db: Prisma.TransactionClient, session: Stripe.Checkout.Session, type: string) {
         const { bookingId, customerUserId, quotationId, shareId, returnId } = session.metadata ?? {}
         const amountCents = session.amount_total
         const currency = session.currency?.toUpperCase()
@@ -177,69 +260,94 @@ class StripeCheckoutService {
             throw new AppError(400, 'STRIPE_METADATA', 'Invalid checkout details')
         }
 
-        const state = event.type === 'checkout.session.expired' || session.status === 'expired'
+        const state = type === 'checkout.session.expired' || session.status === 'expired'
             ? 'EXPIRED'
-            : event.type === 'checkout.session.async_payment_failed'
+            : type === 'checkout.session.async_payment_failed'
               ? 'FAILED'
               : session.status === 'complete' && session.payment_status === 'paid'
                 ? 'PAID'
                 : 'PROCESSING'
 
-        await prisma.$transaction(async (db) => {
-            // Serialize retries and competing sessions for the same outstanding balance.
-            await db.$queryRaw`SELECT id FROM "Booking" WHERE id = ${bookingId} FOR UPDATE`
-            const sessionId = session.id
-            const attempt = await db.stripeCheckout.findUnique({ where: { sessionId } })
-            if (attempt && (attempt.bookingId !== bookingId || attempt.customerUserId !== customerUserId ||
-                attempt.quotationId !== quotationId || attempt.shareId !== shareId ||
-                attempt.currency !== currency || attempt.amountCents !== amountCents ||
-                attempt.returnId !== returnId)) {
-                throw new AppError(400, 'STRIPE_METADATA', 'Checkout does not match original request')
-            }
-            if (attempt && ['PAID', 'FAILED', 'EXPIRED'].includes(attempt.state)) return
-            if (!attempt && returnId !== undefined) {
-                throw new AppError(400, 'STRIPE_METADATA', 'Unknown checkout')
-            }
+        const sessionId = session.id
+        const attempt = await db.stripeCheckout.findUnique({ where: { sessionId } })
+        if (attempt && (attempt.bookingId !== bookingId || attempt.customerUserId !== customerUserId ||
+            attempt.quotationId !== quotationId || attempt.shareId !== shareId ||
+            attempt.currency !== currency || attempt.amountCents !== amountCents ||
+            attempt.returnId !== (returnId ?? 'legacy:' + sessionId))) {
+            throw new AppError(400, 'STRIPE_METADATA', 'Checkout does not match original request')
+        }
+        if (attempt && state !== 'PAID' && ['PAID', 'FAILED', 'EXPIRED'].includes(attempt.state)) return
+        if (!attempt && returnId !== undefined) {
+            // A lost create response can leave an unexposed session to expire at Stripe.
+            if (state === 'EXPIRED' && await db.stripeCheckout.findFirst({
+                where: { returnId, bookingId, requestHash: { not: null } },
+            })) return
+            throw new AppError(400, 'STRIPE_METADATA', 'Unknown checkout')
+        }
 
-            const booking = await db.booking.findFirst({
-                where: {
-                    id: bookingId, quotationId,
-                    OR: [{ customerUserId }, { customerUserId: null }],
-                    quotation: { customerUserId, shares: { some: { id: shareId } } },
-                },
-            })
-            if (!booking || booking.currency.toUpperCase() !== currency) {
-                throw new AppError(400, 'STRIPE_METADATA', 'Checkout does not match booking')
-            }
-
-            // Sessions created before the migration have no local attempt or return ID.
-            if (attempt) {
-                if (attempt.state === state) return
-                await db.stripeCheckout.update({ where: { sessionId }, data: { state } })
-            }
-            if (state !== 'PAID') return
-
-            const paymentIntent = paymentIntentId(session)
-            if (!paymentIntent) throw new AppError(400, 'STRIPE_METADATA', 'Missing payment intent')
-            if (await db.payment.findUnique({ where: { stripeCheckoutSessionId: sessionId } })) return
-            const paid = await BookingRepository.sumActivePayments(bookingId, db)
-            if (amountCents !== booking.totalCents - paid) {
-                throw new AppError(400, 'STRIPE_AMOUNT', 'Checkout does not match outstanding balance')
-            }
-
-            // Adaptive Pricing reports local presentation separately from the ledger total.
-            const local = session.presentment_details
-            const notes = local
-                ? `Stripe Checkout (presented ${local.presentment_amount} ${local.presentment_currency.toUpperCase()})`
-                : 'Stripe Checkout'
-            await PaymentService.recordPayment({
-                bookingId, amountCents, method: 'STRIPE', reference: paymentIntent, notes,
-                stripeCheckoutSessionId: sessionId, stripePaymentIntentId: paymentIntent,
-                createdById: customerUserId, actorId: customerUserId,
-            }, db)
+        const booking = await db.booking.findFirst({
+            where: {
+                id: bookingId, quotationId,
+                OR: [{ customerUserId }, { customerUserId: null }],
+                quotation: { customerUserId, shares: { some: { id: shareId } } },
+            },
         })
+        if (!booking || booking.currency.toUpperCase() !== currency) {
+            throw new AppError(400, 'STRIPE_METADATA', 'Checkout does not match booking')
+        }
 
-        return { received: true, handled: true }
+        // Track delayed payments from sessions issued before return IDs existed.
+        if (attempt) {
+            if (attempt.state === state) return
+            await db.stripeCheckout.update({ where: { sessionId }, data: { state } })
+        }
+        if (!attempt && state === 'PROCESSING') {
+            await db.stripeCheckout.create({ data: {
+                sessionId, returnId: 'legacy:' + sessionId, bookingId, customerUserId, quotationId,
+                shareId, amountCents, currency, state,
+            } })
+        }
+        if (state === 'PROCESSING') return state
+        if (state !== 'PAID') return
+
+        const paymentIntent = paymentIntentId(session)
+        if (!paymentIntent) throw new AppError(400, 'STRIPE_METADATA', 'Missing payment intent')
+        if (await db.payment.findUnique({ where: { stripeCheckoutSessionId: sessionId } })) return
+        if (await db.payment.findUnique({ where: { stripePaymentIntentId: paymentIntent } })) return
+
+        // Adaptive Pricing reports local presentation separately from the ledger total.
+        const local = session.presentment_details
+        const notes = local
+            ? `Stripe Checkout (presented ${local.presentment_amount} ${local.presentment_currency.toUpperCase()})`
+            : 'Stripe Checkout'
+        await PaymentService.recordPayment({
+            bookingId, amountCents, method: 'STRIPE', reference: paymentIntent, notes,
+            stripeCheckoutSessionId: sessionId, stripePaymentIntentId: paymentIntent,
+            createdById: customerUserId, actorId: customerUserId,
+        }, db)
+        return state
+    }
+
+    // Recover missed webhooks and changes made outside the payment service.
+    async reconcileOutstanding() {
+        const rows = await prisma.$queryRaw<{ bookingId: string }[]>`
+            SELECT DISTINCT c."bookingId" FROM "StripeCheckout" c
+            JOIN "Booking" b ON b.id = c."bookingId"
+            WHERE c.state = 'PROCESSING' OR (c.state = 'OPEN' AND (
+                b.status = 'CANCELLED' OR c.currency <> upper(b.currency)
+                OR c."amountCents" <> b."totalCents" - b."paidCents"
+                OR c."expiresAt" IS NULL OR c."expiresAt" <= NOW()
+                OR EXISTS (SELECT 1 FROM "StripeCheckout" other
+                    WHERE other."bookingId" = b.id AND other.state = 'OPEN'
+                    AND other."sessionId" <> c."sessionId")
+            ))`
+        for (const { bookingId } of rows) {
+            try {
+                await withBookingLock(bookingId, db => this.reconcile(db, bookingId))
+            } catch {
+                console.error('Checkout reconciliation failed for booking', bookingId)
+            }
+        }
     }
 
     async checkoutStatus(customerUserId: string, id: string) {

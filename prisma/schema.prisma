@@ -516,7 +516,7 @@ model Payment {
   notes                    String?
   reference                String?
   stripeCheckoutSessionId  String?        @unique
-  stripePaymentIntentId    String?
+  stripePaymentIntentId    String?        @unique
   createdById              String?
   createdBy                User?          @relation("PaymentCreator", fields: [createdById], references: [id], onDelete: SetNull)
   voidedAt                 DateTime?
@@ -593,4 +593,8 @@ model StripeCheckout {
   amountCents    Int
   currency       String
   state          CheckoutState @default(OPEN)
+  expiresAt      DateTime?
+  requestHash    String?
+
+  @@index([bookingId, state])
 }

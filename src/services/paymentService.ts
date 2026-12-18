@@ -1,3 +1,4 @@
+import { invalidateOpen, withBookingLock } from './checkoutGuard.js'
 import type { Prisma } from '../generated/prisma/client.js'
 import type { BookingPaymentStatus, PaymentMethod, User } from '../generated/prisma/client.js'
 import type { z } from 'zod'
@@ -145,9 +146,15 @@ class PaymentService {
         return serializePayment(payment)
     }
 
-    async recordPayment(input: RecordPaymentInput, db?: Prisma.TransactionClient) {
+    async recordPayment(input: RecordPaymentInput, db?: Prisma.TransactionClient): Promise<ReturnType<typeof serializePayment>> {
         if (input.method === 'STRIPE' && (!db || !input.stripeCheckoutSessionId)) {
             throw new AppError(400, 'STRIPE_ONLY', 'Stripe payments require verified checkout')
+        }
+        if (!db) {
+            return withBookingLock(input.bookingId, async tx => {
+                await invalidateOpen(tx, input.bookingId)
+                return this.recordPayment(input, tx)
+            })
         }
         if (input.stripeCheckoutSessionId) {
             const existing = await PaymentRepository.findByStripeCheckoutSessionId(input.stripeCheckoutSessionId, db)
@@ -156,7 +163,7 @@ class PaymentService {
 
         const booking = await BookingRepository.findById(input.bookingId, db)
         if (!booking) throw new AppError(404, 'NOT_FOUND', 'Booking not found')
-        if (booking.status === 'CANCELLED') {
+        if (booking.status === 'CANCELLED' && input.method !== 'STRIPE') {
             throw new AppError(400, 'BOOKING_CANCELLED', 'Cannot record payments on a cancelled booking')
         }
 
@@ -227,80 +234,92 @@ class PaymentService {
     }
 
     async update(actor: Actor, id: string, input: z.infer<typeof paymentUpdateSchema>) {
-        const existing = await PaymentRepository.findById(id)
-        if (!existing) throw new AppError(404, 'NOT_FOUND', 'Payment not found')
-        if (existing.voidedAt) throw new AppError(400, 'PAYMENT_VOIDED', 'Cannot update a voided payment')
+        const target = await PaymentRepository.findById(id)
+        if (!target) throw new AppError(404, 'NOT_FOUND', 'Payment not found')
+        return withBookingLock(target.bookingId, async db => {
+            const existing = await PaymentRepository.findById(id, db)
+            if (!existing) throw new AppError(404, 'NOT_FOUND', 'Payment not found')
+            if (existing.voidedAt) throw new AppError(400, 'PAYMENT_VOIDED', 'Cannot update a voided payment')
 
-        if ((input.method === 'STRIPE' && existing.method !== 'STRIPE') ||
-            (existing.method === 'STRIPE' && ((input.method && input.method !== 'STRIPE') ||
-                (input.amountCents !== undefined && input.amountCents !== existing.amountCents)))) {
-            throw new AppError(400, 'STRIPE_ONLY', 'Cannot change Stripe payment method or amount')
-        }
-        const payment = await PaymentRepository.update(id, {
-            ...(input.amountCents !== undefined ? { amountCents: input.amountCents } : {}),
-            ...(input.method !== undefined ? { method: input.method } : {}),
-            ...(input.paidAt !== undefined ? { paidAt: new Date(input.paidAt) } : {}),
-            ...(input.notes !== undefined ? { notes: input.notes } : {}),
-            ...(input.reference !== undefined ? { reference: input.reference } : {}),
-        })
-
-        if (input.amountCents !== undefined || input.paidAt !== undefined) {
-            await recomputeBookingPaymentState(existing.bookingId)
-            const linked = await FinanceRepository.findEntryByPaymentId(id)
-            if (linked && !linked.voidedAt) {
-                await FinanceRepository.updateEntry(linked.id, {
-                    ...(input.amountCents !== undefined ? { amountCents: input.amountCents } : {}),
-                    ...(input.paidAt !== undefined ? { occurredAt: new Date(input.paidAt) } : {}),
-                })
+            if ((input.method === 'STRIPE' && existing.method !== 'STRIPE') ||
+                (existing.method === 'STRIPE' && ((input.method && input.method !== 'STRIPE') ||
+                    (input.amountCents !== undefined && input.amountCents !== existing.amountCents)))) {
+                throw new AppError(400, 'STRIPE_ONLY', 'Cannot change Stripe payment method or amount')
             }
-        }
+            if (input.amountCents !== undefined && input.amountCents !== existing.amountCents) {
+                await invalidateOpen(db, existing.bookingId)
+            }
+            const payment = await PaymentRepository.update(id, {
+                ...(input.amountCents !== undefined ? { amountCents: input.amountCents } : {}),
+                ...(input.method !== undefined ? { method: input.method } : {}),
+                ...(input.paidAt !== undefined ? { paidAt: new Date(input.paidAt) } : {}),
+                ...(input.notes !== undefined ? { notes: input.notes } : {}),
+                ...(input.reference !== undefined ? { reference: input.reference } : {}),
+            }, db)
 
-        await AuditLogRepository.create({
-            actorId: actor.id,
-            subjectUserId: existing.customerUserId,
-            action: 'payment.updated',
-            metadata: { paymentId: id, bookingId: existing.bookingId, changes: input },
+            if (input.amountCents !== undefined || input.paidAt !== undefined) {
+                await recomputeBookingPaymentState(existing.bookingId, db)
+                const linked = await FinanceRepository.findEntryByPaymentId(id, db)
+                if (linked && !linked.voidedAt) {
+                    await FinanceRepository.updateEntry(linked.id, {
+                        ...(input.amountCents !== undefined ? { amountCents: input.amountCents } : {}),
+                        ...(input.paidAt !== undefined ? { occurredAt: new Date(input.paidAt) } : {}),
+                    }, db)
+                }
+            }
+
+            await AuditLogRepository.create({
+                actorId: actor.id,
+                subjectUserId: existing.customerUserId,
+                action: 'payment.updated',
+                metadata: { paymentId: id, bookingId: existing.bookingId, changes: input },
+            }, db)
+
+            const refreshed = await PaymentRepository.findById(payment.id, db)
+            return serializePayment(refreshed!)
         })
-
-        const refreshed = await PaymentRepository.findById(payment.id)
-        return serializePayment(refreshed!)
     }
 
     async void(actor: Actor, id: string, input: z.infer<typeof paymentVoidSchema>) {
-        const existing = await PaymentRepository.findById(id)
-        if (!existing) throw new AppError(404, 'NOT_FOUND', 'Payment not found')
-        if (existing.voidedAt) throw new AppError(400, 'ALREADY_VOIDED', 'Payment is already voided')
+        const target = await PaymentRepository.findById(id)
+        if (!target) throw new AppError(404, 'NOT_FOUND', 'Payment not found')
+        return withBookingLock(target.bookingId, async db => {
+            const existing = await PaymentRepository.findById(id, db)
+            if (!existing) throw new AppError(404, 'NOT_FOUND', 'Payment not found')
+            if (existing.voidedAt) throw new AppError(400, 'ALREADY_VOIDED', 'Payment is already voided')
 
-        const payment = await PaymentRepository.update(id, {
-            voidedAt: new Date(),
-            voidReason: input.reason ?? null,
-            voidedBy: { connect: { id: actor.id } },
-        })
-
-        await recomputeBookingPaymentState(existing.bookingId)
-
-        const linked = await FinanceRepository.findEntryByPaymentId(id)
-        if (linked && !linked.voidedAt) {
-            await FinanceRepository.updateEntry(linked.id, {
+            await invalidateOpen(db, existing.bookingId)
+            const payment = await PaymentRepository.update(id, {
                 voidedAt: new Date(),
-                voidReason: input.reason ?? 'Linked payment voided',
+                voidReason: input.reason ?? null,
                 voidedBy: { connect: { id: actor.id } },
-            })
-        }
+            }, db)
 
-        await AuditLogRepository.create({
-            actorId: actor.id,
-            subjectUserId: existing.customerUserId,
-            action: 'payment.voided',
-            metadata: {
-                paymentId: id,
-                bookingId: existing.bookingId,
-                reason: input.reason ?? null,
-            },
+            await recomputeBookingPaymentState(existing.bookingId, db)
+
+            const linked = await FinanceRepository.findEntryByPaymentId(id, db)
+            if (linked && !linked.voidedAt) {
+                await FinanceRepository.updateEntry(linked.id, {
+                    voidedAt: new Date(),
+                    voidReason: input.reason ?? 'Linked payment voided',
+                    voidedBy: { connect: { id: actor.id } },
+                }, db)
+            }
+
+            await AuditLogRepository.create({
+                actorId: actor.id,
+                subjectUserId: existing.customerUserId,
+                action: 'payment.voided',
+                metadata: {
+                    paymentId: id,
+                    bookingId: existing.bookingId,
+                    reason: input.reason ?? null,
+                },
+            }, db)
+
+            const refreshed = await PaymentRepository.findById(payment.id, db)
+            return serializePayment(refreshed!)
         })
-
-        const refreshed = await PaymentRepository.findById(payment.id)
-        return serializePayment(refreshed!)
     }
 
     async summary(query: z.infer<typeof paymentSummarySchema>) {

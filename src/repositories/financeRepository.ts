@@ -107,8 +107,8 @@ class FinanceRepository {
         })
     }
 
-    async findEntryByPaymentId(paymentId: string) {
-        return prisma.financeEntry.findUnique({
+    async findEntryByPaymentId(paymentId: string, db: Prisma.TransactionClient = prisma) {
+        return db.financeEntry.findUnique({
             where: { paymentId },
             include: financeEntryInclude,
         })
@@ -121,8 +121,8 @@ class FinanceRepository {
         })
     }
 
-    async updateEntry(id: string, data: Prisma.FinanceEntryUpdateInput) {
-        return prisma.financeEntry.update({
+    async updateEntry(id: string, data: Prisma.FinanceEntryUpdateInput, db: Prisma.TransactionClient = prisma) {
+        return db.financeEntry.update({
             where: { id },
             data,
             include: financeEntryInclude,

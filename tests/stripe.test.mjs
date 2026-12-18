@@ -26,11 +26,15 @@ const db = {
     },
     $queryRaw: () => [],
     stripeCheckout: {
+        create: ({ data }) => { store.attempt = data },
+        findMany: () => [],
+        updateMany: () => ({}),
         findUnique: ({ where }) => where.sessionId === session.id ? store.attempt : null,
-        findFirst: ({ where }) => Object.entries(where).every(([k,v]) => store.attempt[k] === v) ? store.attempt : null,
+        findFirst: ({ where }) => store.attempt && Object.entries(where).every(([k,v]) => store.attempt[k] === v) ? store.attempt : null,
         update: ({ data }) => Object.assign(store.attempt, data),
     },
     booking: {
+        findUniqueOrThrow: () => store.booking,
         findFirst: ({ where }) => where.id === 'booking' && where.quotationId === 'quote' &&
             where.quotation.customerUserId === 'user' && where.quotation.shares.some.id === 'share' ? store.booking : null,
         findUnique: () => store.booking,
@@ -116,8 +120,8 @@ test('invalid metadata, intent, reference, currency and amount', async () => {
         noPayment()
     }
     store.booking.totalCents++
-    await assert.rejects(deliver(), { code: 'STRIPE_AMOUNT' })
-    noPayment()
+    await deliver()
+    assert.equal(store.booking.paymentStatus, 'PARTIAL')
 })
 test('unpaid return, cancellation, unknown and foreign IDs', async () => {
     assert.equal(await status(), 'processing')
@@ -131,11 +135,11 @@ test('webhook arrives after return', async () => {
     await deliver()
     assert.equal(await status(), 'success')
 })
-test('cancelled booking rolls back', async () => {
+test('late receipt on cancelled booking is preserved', async () => {
     store.booking.status = 'CANCELLED'
-    await assert.rejects(deliver(), { code: 'BOOKING_CANCELLED' })
-    noPayment()
-    assert.equal(await status(), 'processing')
+    await deliver()
+    assert.equal(store.booking.status, 'CANCELLED')
+    assert.equal(await status(), 'success')
 })
 test('accounting write failure allows retry', async t => {
     t.mock.method(db.financeEntry, 'create', () => { throw Error('offline') }, { times: 1 })
