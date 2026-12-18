@@ -1,8 +1,9 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type Stripe from 'stripe'
 
 import { AppError } from '../lib/errors.js'
 import { formatMoney } from '../lib/money.js'
+import { prisma } from '../lib/prisma.js'
 import { getStripe } from '../lib/stripe.js'
 import BookingRepository from '../repositories/bookingRepository.js'
 import QuotationRepository from '../repositories/quotationRepository.js'
@@ -88,6 +89,7 @@ class StripeCheckoutService {
         // Adaptive Pricing keeps the ledger in USD and lets Stripe present a local currency (e.g. PHP).
         const enableAdaptivePricing = preferredCurrency === 'PHP' && bookingCurrency === 'USD'
 
+        const returnId = randomUUID()
         let session: Stripe.Checkout.Session
         try {
             session = await stripe.checkout.sessions.create({
@@ -114,9 +116,10 @@ class StripeCheckoutService {
                     quotationId: quote.id,
                     shareId: share.id,
                     preferredCurrency,
+                    returnId,
                 },
-                success_url: `${origin}/payments/complete?status=success&token=${returnToken}`,
-                cancel_url: `${origin}/payments/complete?status=cancel&token=${returnToken}`,
+                success_url: `${origin}/payments/complete?session_id={CHECKOUT_SESSION_ID}&token=${returnToken}`,
+                cancel_url: `${origin}/payments/complete?cancel_id=${returnId}&token=${returnToken}`,
             })
         } catch (err) {
             const message = err instanceof Error ? err.message : 'Unable to start Stripe Checkout'
@@ -126,6 +129,14 @@ class StripeCheckoutService {
         if (!session.url) {
             throw new AppError(500, 'STRIPE_ERROR', 'Stripe did not return a checkout URL')
         }
+
+        await prisma.stripeCheckout.create({
+            data: {
+                sessionId: session.id, returnId, customerUserId: authUserId,
+                bookingId: booking.id, quotationId: quote.id, shareId: share.id,
+                amountCents: remainingCents, currency: bookingCurrency,
+            },
+        })
 
         return {
             url: session.url,
@@ -149,50 +160,104 @@ class StripeCheckoutService {
             throw new AppError(400, 'STRIPE_SIGNATURE', 'Invalid Stripe webhook signature')
         }
 
-        if (event.type !== 'checkout.session.completed') {
+        if (event.type !== 'checkout.session.completed' &&
+            event.type !== 'checkout.session.async_payment_succeeded' &&
+            event.type !== 'checkout.session.async_payment_failed' &&
+            event.type !== 'checkout.session.expired') {
             return { received: true, handled: false }
         }
 
-        const session = event.data.object as Stripe.Checkout.Session
-        if (session.payment_status !== 'paid' && session.status !== 'complete') {
-            return { received: true, handled: false }
-        }
-
-        const bookingId = session.metadata?.bookingId ?? session.client_reference_id
-        if (!bookingId) {
-            throw new AppError(400, 'STRIPE_METADATA', 'Checkout session missing booking id')
-        }
-
+        const session = event.data.object
+        const { bookingId, customerUserId, quotationId, shareId, returnId } = session.metadata ?? {}
         const amountCents = session.amount_total
-        if (amountCents == null || amountCents <= 0) {
-            throw new AppError(400, 'STRIPE_AMOUNT', 'Checkout session has no payable amount')
+        const currency = session.currency?.toUpperCase()
+        if (!session.id || session.mode !== 'payment' || !bookingId || bookingId !== session.client_reference_id ||
+            !customerUserId || !quotationId || !shareId || !currency || !amountCents ||
+            !Number.isSafeInteger(amountCents) || amountCents <= 0) {
+            throw new AppError(400, 'STRIPE_METADATA', 'Invalid checkout details')
         }
 
-        const paymentIntent = paymentIntentId(session)
-        const presentment = (
-            session as Stripe.Checkout.Session & {
-                presentment_details?: { presentment_amount?: number; presentment_currency?: string } | null
-            }
-        ).presentment_details
-        const notes =
-            presentment?.presentment_currency && presentment.presentment_amount != null
-                ? `Stripe Checkout (presented ${presentment.presentment_amount} ${presentment.presentment_currency.toUpperCase()})`
-                : 'Stripe Checkout'
+        const state = event.type === 'checkout.session.expired' || session.status === 'expired'
+            ? 'EXPIRED'
+            : event.type === 'checkout.session.async_payment_failed'
+              ? 'FAILED'
+              : session.status === 'complete' && session.payment_status === 'paid'
+                ? 'PAID'
+                : 'PROCESSING'
 
-        await PaymentService.recordPayment({
-            bookingId,
-            amountCents,
-            method: 'STRIPE',
-            paidAt: new Date(),
-            reference: paymentIntent,
-            notes,
-            stripeCheckoutSessionId: session.id,
-            stripePaymentIntentId: paymentIntent,
-            createdById: session.metadata?.customerUserId ?? null,
-            actorId: session.metadata?.customerUserId ?? null,
+        await prisma.$transaction(async (db) => {
+            // Serialize retries and competing sessions for the same outstanding balance.
+            await db.$queryRaw`SELECT id FROM "Booking" WHERE id = ${bookingId} FOR UPDATE`
+            const sessionId = session.id
+            const attempt = await db.stripeCheckout.findUnique({ where: { sessionId } })
+            if (attempt && (attempt.bookingId !== bookingId || attempt.customerUserId !== customerUserId ||
+                attempt.quotationId !== quotationId || attempt.shareId !== shareId ||
+                attempt.currency !== currency || attempt.amountCents !== amountCents ||
+                attempt.returnId !== returnId)) {
+                throw new AppError(400, 'STRIPE_METADATA', 'Checkout does not match original request')
+            }
+            if (attempt && ['PAID', 'FAILED', 'EXPIRED'].includes(attempt.state)) return
+            if (!attempt && returnId !== undefined) {
+                throw new AppError(400, 'STRIPE_METADATA', 'Unknown checkout')
+            }
+
+            const booking = await db.booking.findFirst({
+                where: {
+                    id: bookingId, quotationId,
+                    OR: [{ customerUserId }, { customerUserId: null }],
+                    quotation: { customerUserId, shares: { some: { id: shareId } } },
+                },
+            })
+            if (!booking || booking.currency.toUpperCase() !== currency) {
+                throw new AppError(400, 'STRIPE_METADATA', 'Checkout does not match booking')
+            }
+
+            // Sessions created before the migration have no local attempt or return ID.
+            if (attempt) {
+                if (attempt.state === state) return
+                await db.stripeCheckout.update({ where: { sessionId }, data: { state } })
+            }
+            if (state !== 'PAID') return
+
+            const paymentIntent = paymentIntentId(session)
+            if (!paymentIntent) throw new AppError(400, 'STRIPE_METADATA', 'Missing payment intent')
+            if (await db.payment.findUnique({ where: { stripeCheckoutSessionId: sessionId } })) return
+            const paid = await BookingRepository.sumActivePayments(bookingId, db)
+            if (amountCents !== booking.totalCents - paid) {
+                throw new AppError(400, 'STRIPE_AMOUNT', 'Checkout does not match outstanding balance')
+            }
+
+            // Adaptive Pricing reports local presentation separately from the ledger total.
+            const local = session.presentment_details
+            const notes = local
+                ? `Stripe Checkout (presented ${local.presentment_amount} ${local.presentment_currency.toUpperCase()})`
+                : 'Stripe Checkout'
+            await PaymentService.recordPayment({
+                bookingId, amountCents, method: 'STRIPE', reference: paymentIntent, notes,
+                stripeCheckoutSessionId: sessionId, stripePaymentIntentId: paymentIntent,
+                createdById: customerUserId, actorId: customerUserId,
+            }, db)
         })
 
         return { received: true, handled: true }
+    }
+
+    async checkoutStatus(customerUserId: string, id: string) {
+        const cancelled = !id.startsWith('cs_')
+        const attempt = await prisma.stripeCheckout.findFirst({
+            where: { customerUserId, ...(cancelled ? { returnId: id } : { sessionId: id }) },
+        })
+        if (!attempt) throw new AppError(404, 'NOT_FOUND', 'Checkout not found')
+        if (attempt.state === 'PAID') {
+            const payment = await prisma.payment.findFirst({
+                where: { stripeCheckoutSessionId: attempt.sessionId, bookingId: attempt.bookingId,
+                    method: 'STRIPE', voidedAt: null },
+            })
+            return { status: payment ? 'success' : 'unavailable' }
+        }
+        if (attempt.state === 'FAILED') return { status: 'failed' }
+        if (attempt.state === 'EXPIRED') return { status: 'expired' }
+        return { status: cancelled && attempt.state === 'OPEN' ? 'cancelled' : 'processing' }
     }
 }
 

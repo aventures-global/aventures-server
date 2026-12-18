@@ -12,6 +12,13 @@ class StripeController {
         res.json(await StripeCheckoutService.createShareCheckoutSession(userId, String(req.params.token)))
     }
 
+    async checkoutStatus(req: Request, res: Response) {
+        const userId = req.auth?.userId
+        if (!userId) throw new AppError(401, 'UNAUTHORIZED', 'Authentication required')
+        res.set('Cache-Control', 'no-store')
+        res.json(await StripeCheckoutService.checkoutStatus(userId, String(req.params.id)))
+    }
+
     async webhook(req: Request, res: Response) {
         const signature = req.headers['stripe-signature']
         const rawBody = req.body

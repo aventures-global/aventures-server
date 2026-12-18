@@ -574,3 +574,23 @@ model FinanceEntry {
   @@index([occurredAt])
   @@index([voidedAt])
 }
+
+enum CheckoutState {
+  OPEN
+  PROCESSING
+  FAILED
+  EXPIRED
+  PAID
+}
+
+model StripeCheckout {
+  sessionId      String @id
+  returnId       String @unique
+  customerUserId String
+  bookingId      String
+  quotationId    String
+  shareId        String
+  amountCents    Int
+  currency       String
+  state          CheckoutState @default(OPEN)
+}

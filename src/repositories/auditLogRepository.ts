@@ -10,8 +10,8 @@ class AuditLogRepository {
         subjectUserId: string | null
         action: string
         metadata?: Record<string, unknown>
-    }) {
-        return prisma.auditLog.create({
+    }, db: Prisma.TransactionClient = prisma) {
+        return db.auditLog.create({
             data: {
                 actorId: entry.actorId,
                 subjectUserId: entry.subjectUserId,

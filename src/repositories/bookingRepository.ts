@@ -81,8 +81,8 @@ class BookingRepository {
         return { items, total }
     }
 
-    async findById(id: string) {
-        return prisma.booking.findUnique({
+    async findById(id: string, db: Prisma.TransactionClient = prisma) {
+        return db.booking.findUnique({
             where: { id },
             include: bookingInclude,
         })
@@ -102,15 +102,16 @@ class BookingRepository {
     async updatePaymentState(
         id: string,
         data: { paidCents: number; paymentStatus: BookingPaymentStatus },
+        db: Prisma.TransactionClient = prisma,
     ) {
-        return prisma.booking.update({
+        return db.booking.update({
             where: { id },
             data,
         })
     }
 
-    async sumActivePayments(bookingId: string) {
-        const result = await prisma.payment.aggregate({
+    async sumActivePayments(bookingId: string, db: Prisma.TransactionClient = prisma) {
+        const result = await db.payment.aggregate({
             where: { bookingId, voidedAt: null },
             _sum: { amountCents: true },
         })

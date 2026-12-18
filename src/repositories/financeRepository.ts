@@ -37,8 +37,8 @@ class FinanceRepository {
         return prisma.financeCategory.findUnique({ where: { id } })
     }
 
-    async findSystemIncomeCategory() {
-        return prisma.financeCategory.findFirst({
+    async findSystemIncomeCategory(db: Prisma.TransactionClient = prisma) {
+        return db.financeCategory.findFirst({
             where: { type: 'INCOME', isSystem: true, name: 'Customer payments', archivedAt: null },
         })
     }
@@ -114,8 +114,8 @@ class FinanceRepository {
         })
     }
 
-    async createEntry(data: Prisma.FinanceEntryCreateInput) {
-        return prisma.financeEntry.create({
+    async createEntry(data: Prisma.FinanceEntryCreateInput, db: Prisma.TransactionClient = prisma) {
+        return db.financeEntry.create({
             data,
             include: financeEntryInclude,
         })

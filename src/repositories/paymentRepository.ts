@@ -148,22 +148,22 @@ class PaymentRepository {
         })
     }
 
-    async findById(id: string) {
-        return prisma.payment.findUnique({
+    async findById(id: string, db: Prisma.TransactionClient = prisma) {
+        return db.payment.findUnique({
             where: { id },
             include: paymentInclude,
         })
     }
 
-    async findByStripeCheckoutSessionId(stripeCheckoutSessionId: string) {
-        return prisma.payment.findUnique({
+    async findByStripeCheckoutSessionId(stripeCheckoutSessionId: string, db: Prisma.TransactionClient = prisma) {
+        return db.payment.findUnique({
             where: { stripeCheckoutSessionId },
             include: paymentInclude,
         })
     }
 
-    async create(data: Prisma.PaymentCreateInput) {
-        return prisma.payment.create({
+    async create(data: Prisma.PaymentCreateInput, db: Prisma.TransactionClient = prisma) {
+        return db.payment.create({
             data,
             include: paymentInclude,
         })
