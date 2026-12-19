@@ -60,7 +60,7 @@ export async function financialTests(t, { uid, remote, deliver }) {
         assert.equal((await checkout.checkoutStatus(uid, session.id)).status, 'processing')
     })
     for (const [repo, method] of [[paymentRepo, 'create'], [bookingRepo, 'updatePaymentState'],
-        [financeRepo, 'createEntry'], [auditRepo, 'create']]) {
+        [financeRepo, 'createPaymentIncome'], [auditRepo, 'create']]) {
         await t.test('rollback after SQL write ' + repo.constructor.name + '.' + method, async st => {
             const before = await state()
             const original = repo[method].bind(repo)
@@ -142,8 +142,8 @@ export async function financialTests(t, { uid, remote, deliver }) {
     })
     await t.test('manual concurrent receipts, conflict retry, adjustment and void', async st => {
         const input = { bookingId, amountCents: 500, method: 'CASH', idempotencyKey: randomUUID() }
-        const original = financeRepo.createEntry.bind(financeRepo)
-        st.mock.method(financeRepo, 'createEntry', async (...args) => {
+        const original = financeRepo.createPaymentIncome.bind(financeRepo)
+        st.mock.method(financeRepo, 'createPaymentIncome', async (...args) => {
             await original(...args)
             throw Object.assign(Error('serialization failure'), { code: 'P2034' })
         }, { times: 1 })

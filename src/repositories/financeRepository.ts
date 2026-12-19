@@ -114,6 +114,10 @@ class FinanceRepository {
         })
     }
 
+    async createPaymentIncome(data: Prisma.FinanceEntryUncheckedCreateInput, db: Prisma.TransactionClient) {
+        return db.financeEntry.create({ data, select: { id: true } })
+    }
+
     async createEntry(data: Prisma.FinanceEntryCreateInput, db: Prisma.TransactionClient = prisma) {
         return db.financeEntry.create({
             data,

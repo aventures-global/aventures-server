@@ -1,5 +1,5 @@
 import { type CheckoutSnapshot, invalidateOpen, withBookingLock } from './checkoutGuard.js'
-import type { Prisma } from '../generated/prisma/client.js'
+import type { Booking, Payment, Prisma } from '../generated/prisma/client.js'
 import type { BookingPaymentStatus, PaymentMethod, User } from '../generated/prisma/client.js'
 import type { z } from 'zod'
 
@@ -105,8 +105,8 @@ function serializePayment(payment: PaymentWithRelations) {
     }
 }
 
-async function recomputeBookingPaymentState(bookingId: string, db: Prisma.TransactionClient) {
-    const booking = await BookingRepository.findById(bookingId, db)
+async function recomputeBookingPaymentState(bookingId: string, db: Prisma.TransactionClient, locked?: Booking) {
+    const booking = locked ?? await db.booking.findUnique({ where: { id: bookingId } })
     if (!booking) throw new AppError(404, 'NOT_FOUND', 'Booking not found')
     const paidCents = await BookingRepository.sumActivePayments(bookingId, db)
     const paymentStatus: BookingPaymentStatus = computePaymentStatus(booking.totalCents, paidCents)
@@ -116,22 +116,24 @@ async function recomputeBookingPaymentState(bookingId: string, db: Prisma.Transa
     return { paidCents, paymentStatus }
 }
 
-async function ensureReceipt(db: Prisma.TransactionClient, payment: PaymentWithRelations,
+async function ensureReceipt(db: Prisma.TransactionClient, payment: Payment & { booking: Booking },
     actorId: string | null, replay: boolean) {
     const { booking, createdById } = payment
-    let linked = replay ? await FinanceRepository.findEntryByPaymentId(payment.id, db) : null
-    if (linked) {
-        if (linked.type !== 'INCOME' || linked.currency !== payment.currency ||
-            linked.amountCents !== payment.amountCents || !!linked.voidedAt !== !!payment.voidedAt ||
-            linked.occurredAt.getTime() !== payment.paidAt.getTime()) {
+    let linked: { id: string }
+    const existing = replay ? await FinanceRepository.findEntryByPaymentId(payment.id, db) : null
+    if (existing) {
+        linked = existing
+        if (existing.type !== 'INCOME' || existing.currency !== payment.currency ||
+            existing.amountCents !== payment.amountCents || !!existing.voidedAt !== !!payment.voidedAt ||
+            existing.occurredAt.getTime() !== payment.paidAt.getTime()) {
             throw new AppError(409, 'LEDGER_CONFLICT', 'Linked income differs from payment. Review required.')
         }
     } else {
         const category = await FinanceRepository.findSystemIncomeCategory(db)
         if (!category) throw new AppError(503, 'MISSING_PAYMENT_CATEGORY', 'Active Customer payments income category required')
-        linked = await FinanceRepository.createEntry({
+        linked = await FinanceRepository.createPaymentIncome({
             type: 'INCOME',
-            category: { connect: { id: category.id } },
+            categoryId: category.id,
             amountCents: payment.amountCents,
             currency: payment.currency,
             occurredAt: payment.paidAt,
@@ -139,9 +141,9 @@ async function ensureReceipt(db: Prisma.TransactionClient, payment: PaymentWithR
             notes: payment.reference ? `Ref: ${payment.reference}` : payment.notes,
             voidedAt: payment.voidedAt,
             voidReason: payment.voidReason,
-            ...(payment.voidedById ? { voidedBy: { connect: { id: payment.voidedById } } } : {}),
-            payment: { connect: { id: payment.id } },
-            ...(createdById ? { createdBy: { connect: { id: createdById } } } : {}),
+            voidedById: payment.voidedById,
+            paymentId: payment.id,
+            createdById,
         }, db)
     }
 
@@ -208,6 +210,19 @@ class PaymentService {
         if (!db) {
             return withBookingLock(input.bookingId, (tx, snapshot) => this.recordPayment(input, tx, snapshot))
         }
+        const id = await this.persistPayment(input, db, snapshot)
+        return this.getInTransaction(id, db)
+    }
+
+    // The webhook already validated this booking under FOR UPDATE. It needs no admin DTO.
+    async recordStripePayment(input: RecordPaymentInput, db: Prisma.TransactionClient, locked: Booking) {
+        if (input.method !== 'STRIPE' || !input.stripeCheckoutSessionId || !input.stripePaymentIntentId ||
+            locked.id !== input.bookingId) throw new AppError(400, 'STRIPE_ONLY', 'Invalid Stripe settlement')
+        await this.persistPayment(input, db, undefined, locked)
+    }
+
+    private async persistPayment(input: RecordPaymentInput, db: Prisma.TransactionClient,
+        snapshot?: CheckoutSnapshot, locked?: Booking) {
         const session = input.stripeCheckoutSessionId
         const intent = input.stripePaymentIntentId
         const existing = (session && await PaymentRepository.findByStripeCheckoutSessionId(session, db)) ||
@@ -223,10 +238,10 @@ class PaymentService {
             }
             await ensureReceipt(db, existing, existing.createdById ?? null, true)
             await recomputeBookingPaymentState(existing.bookingId, db)
-            return this.getInTransaction(existing.id, db)
+            return existing.id
         }
 
-        const booking = await BookingRepository.findById(input.bookingId, db)
+        const booking = locked ?? await db.booking.findUnique({ where: { id: input.bookingId } })
         if (!booking) throw new AppError(404, 'NOT_FOUND', 'Booking not found')
         if (booking.status === 'CANCELLED' && input.method !== 'STRIPE') {
             throw new AppError(400, 'BOOKING_CANCELLED', 'Cannot record payments on a cancelled booking')
@@ -238,10 +253,8 @@ class PaymentService {
 
         const payment = await PaymentRepository.create({
             manualKey: input.manualKey,
-            booking: { connect: { id: booking.id } },
-            ...(booking.customerUserId
-                ? { customer: { connect: { id: booking.customerUserId } } }
-                : {}),
+            bookingId: booking.id,
+            customerUserId: booking.customerUserId,
             amountCents: input.amountCents,
             currency: booking.currency,
             method: input.method,
@@ -250,15 +263,12 @@ class PaymentService {
             reference: input.reference ?? null,
             stripeCheckoutSessionId: input.stripeCheckoutSessionId ?? null,
             stripePaymentIntentId: input.stripePaymentIntentId ?? null,
-            ...(createdById ? { createdBy: { connect: { id: createdById } } } : {}),
+            createdById,
         }, db)
 
-        await recomputeBookingPaymentState(booking.id, db)
-
-        await ensureReceipt(db, payment, actorId, false)
-
-        const refreshed = await PaymentRepository.findById(payment.id, db)
-        return serializePayment(refreshed!)
+        await recomputeBookingPaymentState(booking.id, db, booking)
+        await ensureReceipt(db, { ...payment, booking }, actorId, false)
+        return payment.id
     }
 
     async create(actor: Actor, input: z.infer<typeof paymentCreateSchema>) {

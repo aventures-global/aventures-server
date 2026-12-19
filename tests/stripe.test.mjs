@@ -46,7 +46,8 @@ const db = {
         findUnique: () => store.payment,
         create: ({ data }) => {
             assert.equal(store.payment, null)
-            store.payment = { ...data, bookingId: data.booking.connect.id, id: 'payment', booking: store.booking, customer: null, createdBy: null,
+            assert.equal(data.bookingId, store.booking.id)
+            store.payment = { ...data, id: 'payment', booking: store.booking, customer: null, createdBy: null,
                 createdAt: new Date(), updatedAt: new Date() }
             return store.payment
         },

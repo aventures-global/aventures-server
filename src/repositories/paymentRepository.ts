@@ -162,11 +162,8 @@ class PaymentRepository {
         })
     }
 
-    async create(data: Prisma.PaymentCreateInput, db: Prisma.TransactionClient = prisma) {
-        return db.payment.create({
-            data,
-            include: paymentInclude,
-        })
+    async create(data: Prisma.PaymentUncheckedCreateInput, db: Prisma.TransactionClient) {
+        return db.payment.create({ data })
     }
 
     async update(id: string, data: Prisma.PaymentUpdateInput, db: Prisma.TransactionClient = prisma) {

@@ -356,11 +356,11 @@ class StripeCheckoutService {
         const notes = local
             ? `Stripe Checkout (presented ${local.presentment_amount} ${local.presentment_currency.toUpperCase()})`
             : 'Stripe Checkout'
-        await PaymentService.recordPayment({
+        await PaymentService.recordStripePayment({
             bookingId, amountCents, method: 'STRIPE', reference: paymentIntent, notes,
             stripeCheckoutSessionId: sessionId, stripePaymentIntentId: paymentIntent,
             createdById: customerUserId, actorId: customerUserId,
-        }, db)
+        }, db, booking)
         return state
     }
 
