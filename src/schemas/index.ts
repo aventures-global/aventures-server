@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { validPhone, phoneHint } from '../lib/phone.js'
 
 import { CAPABILITIES } from '../lib/permissions.js'
 import { SITE_PAGE_IDS } from '../lib/sitePageContent.js'
@@ -364,7 +365,7 @@ export const bootstrapSchema = z.object({
 export const updateMeSchema = z.object({
     firstName: z.string().trim().min(1).max(100).nullable().optional(),
     lastName: z.string().trim().min(1).max(100).nullable().optional(),
-    phone: z.string().trim().min(1).max(40).nullable().optional(),
+    phone: z.string().trim().max(40).nullable().optional().refine(validPhone, phoneHint),
     profilePicture: z.string().nullable().optional(),
     preferredCurrency: z.enum(['USD', 'PHP']).optional(),
 })
@@ -460,7 +461,7 @@ const inquiryBase = {
     firstName: shortText(100),
     lastName: shortText(100),
     email: z.string().trim().email().max(254),
-    phone: optionalText(40),
+    phone: optionalText(40).refine(validPhone, phoneHint),
     honeypot: z.string().max(500).optional(),
 }
 

@@ -1,3 +1,4 @@
+import { quotationGuide } from '../lib/quotationGuide.js'
 import PDFDocument from 'pdfkit'
 
 import { formatMoney } from './money.js'
@@ -288,9 +289,9 @@ export async function buildQuotationPdf(input: QuotationPdfInput): Promise<Buffe
 
     y += 16
     const terms =
-        'This quotation is for review and tracking. Prices may change after the validity date. Online payment is not included.'
+        'Prices may change after the validity date. ' + quotationGuide
     doc.font('Helvetica').fontSize(8)
-    const termsHeight = doc.heightOfString(terms, { width: contentWidth })
+    const termsHeight = doc.heightOfString(terms, { width: contentWidth, lineGap: 1.5 })
     ensureSpace(termsHeight + 4)
     doc.fillColor(MUTED).text(terms, left, y, { width: contentWidth, lineGap: 1.5 })
 

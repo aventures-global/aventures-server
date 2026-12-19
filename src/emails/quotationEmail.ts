@@ -1,3 +1,4 @@
+import { quotationGuide } from '../lib/quotationGuide.js'
 import { colors, escapeHtml, sans, serif } from './inquiryEmail.js'
 
 export function renderQuotationEmail(input: {
@@ -36,7 +37,7 @@ export function renderQuotationEmail(input: {
     textParts.push(
         `View your quotation online: ${input.shareUrl}`,
         'A PDF copy is attached to this email.',
-        `If you have questions, reply to this email or contact ${input.businessName}.`,
+        quotationGuide,
     )
     const text = textParts.join('\n\n')
 
@@ -74,7 +75,7 @@ export function renderQuotationEmail(input: {
                 </td>
             </tr></table>
         </td></tr>
-        <tr><td style="padding:0 40px 40px;font-family:${sans};font-size:12px;line-height:19px;color:rgba(11,11,11,0.55);">A PDF copy is attached to this email.<br>${shareUrl}</td></tr>
+        <tr><td style="padding:0 40px 40px;font-family:${sans};font-size:12px;line-height:19px;color:rgba(11,11,11,0.55);">${escapeHtml(quotationGuide)}<br><br>A PDF copy is attached to this email.<br>${shareUrl}</td></tr>
     </table>
 </td></tr>
 </table>
