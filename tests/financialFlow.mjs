@@ -83,6 +83,17 @@ export async function financialTests(t, { uid, remote, deliver }) {
             await prisma.financeCategory.update({ where: { id }, data: { archivedAt: null } })
         }
     })
+    await t.test('authorized return recovers a missed webhook without a second checkout', async () => {
+        await assert.rejects(checkout.checkoutStatus(actor.id, session.id, true), { code: 'NOT_FOUND' })
+        const paid = session.payment_status
+        session.payment_status = 'unpaid'
+        assert.equal((await checkout.checkoutStatus(uid, session.id, true)).status, 'processing')
+        assert.equal((await state()).payments.length, 0)
+        session.payment_status = paid
+        const statuses = await Promise.all([1, 2].map(() => checkout.checkoutStatus(uid, session.id, true)))
+        assert.deepEqual(statuses.map(s => s.status), ['success', 'success'])
+        assert.equal((await state()).payments.length, 1)
+    })
     await t.test('webhook retry and duplicate confirmation post exactly once', async () => {
         await Promise.all([deliver(session), deliver(session)])
         const result = await state()

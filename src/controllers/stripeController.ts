@@ -16,7 +16,7 @@ class StripeController {
         const userId = req.auth?.userId
         if (!userId) throw new AppError(401, 'UNAUTHORIZED', 'Authentication required')
         res.set('Cache-Control', 'no-store')
-        res.json(await StripeCheckoutService.checkoutStatus(userId, String(req.params.id)))
+        res.json(await StripeCheckoutService.checkoutStatus(userId, String(req.params.id), true))
     }
 
     async webhook(req: Request, res: Response) {

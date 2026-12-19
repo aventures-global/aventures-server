@@ -5,6 +5,7 @@
   "type": "module",
   "main": "dist/index.js",
   "scripts": {
+    "dev:stripe": "tsx scripts/dev-stripe.ts",
     "payments:reconcile": "tsx scripts/reconcile-payments.ts",
     "test:payments": "node --import tsx --test tests/stripe.test.mjs tests/checkout.integration.mjs",
     "dev": "tsx watch src/index.ts",

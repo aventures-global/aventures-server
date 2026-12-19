@@ -44,7 +44,8 @@ export class CheckoutSnapshot {
 }
 
 export async function withBookingLock<T>(bookingId: string,
-    run: (db: Prisma.TransactionClient, snapshot: CheckoutSnapshot) => Promise<T>): Promise<T> {
+    run: (db: Prisma.TransactionClient, snapshot: CheckoutSnapshot) => Promise<T>,
+    timeoutMs = 10000): Promise<T> {
     const snapshot = new CheckoutSnapshot()
     let conflicts = 0
     for (;;) {
@@ -52,7 +53,7 @@ export async function withBookingLock<T>(bookingId: string,
             return await prisma.$transaction(async db => {
                 await db.$queryRaw`SELECT id FROM "Booking" WHERE id = ${bookingId} FOR UPDATE`
                 return run(db, snapshot)
-            }, { isolationLevel: 'ReadCommitted', maxWait: 10000, timeout: 10000 })
+            }, { isolationLevel: 'ReadCommitted', maxWait: 10000, timeout: timeoutMs })
         } catch (error) {
             if (error instanceof RemoteStep) {
                 await error.perform()

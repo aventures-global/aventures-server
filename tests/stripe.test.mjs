@@ -57,6 +57,30 @@ const db = {
 }
 globalThis.prisma = db
 const { default: service } = await import('../src/services/stripeCheckoutService.ts')
+const { getStripe } = await import('../src/lib/stripe.ts')
+test('return lookup ignores foreign sessions and rejects mismatched Stripe metadata', async t => {
+    const read = t.mock.method(getStripe().checkout.sessions, 'retrieve', async () => ({
+        ...session, metadata: { ...metadata, customerUserId: 'different-customer' },
+    }))
+    await assert.rejects(service.checkoutStatus('other', session.id, true), { code: 'NOT_FOUND' })
+    assert.equal(read.mock.callCount(), 0)
+    assert.equal((await service.checkoutStatus('user', session.id, true)).status, 'unavailable')
+    noPayment()
+})
+test('a transient status lookup failure stays pending until Stripe confirms payment', async t => {
+    let offline = true
+    const read = t.mock.method(getStripe().checkout.sessions, 'retrieve', async () => {
+        if (offline) throw Error('Stripe unavailable')
+        return session
+    })
+    assert.equal((await service.checkoutStatus('user', session.id, true)).status, 'processing')
+    noPayment()
+    offline = false
+    assert.equal((await service.checkoutStatus('user', session.id, true)).status, 'success')
+    assert.equal((await service.checkoutStatus('user', session.id, true)).status, 'success')
+    assert.equal(read.mock.callCount(), 2)
+    assert.equal(store.income.length, 1)
+})
 const status = (id = session.id) => service.checkoutStatus('user', id).then(r => r.status)
 function deliver(type = 'completed', changes = {}, secret = process.env.STRIPE_WEBHOOK_SECRET) {
     const payload = JSON.stringify({ type: 'checkout.session.' + type, livemode: false,

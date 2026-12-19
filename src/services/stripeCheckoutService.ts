@@ -267,10 +267,15 @@ class StripeCheckoutService {
             return { received: true, handled: false }
         }
 
-        const session = event.data.object
+        return this.processSession(event.data.object, event.type)
+    }
+
+    private async processSession(session: Stripe.Checkout.Session, type: string) {
         const bookingId = session.metadata?.bookingId
         if (!bookingId) throw new AppError(400, 'STRIPE_METADATA', 'Missing booking')
-        const recorded = await withBookingLock(bookingId, db => this.applySession(db, session, event.type))
+        // A paid session writes the payment, booking, income and audit receipt atomically.
+        const recorded = await withBookingLock(bookingId, db => this.applySession(db, session, type),
+            session.payment_status === 'paid' ? 30000 : undefined)
         // Commit the receipt even if a competing session cannot yet be expired.
         if (recorded === 'PROCESSING') {
             await withBookingLock(bookingId, async (db, snapshot) => {
@@ -381,12 +386,29 @@ class StripeCheckoutService {
         }
     }
 
-    async checkoutStatus(customerUserId: string, id: string) {
+    async checkoutStatus(customerUserId: string, id: string, refresh = false): Promise<{ status: string }> {
         const cancelled = !id.startsWith('cs_')
         const attempt = await prisma.stripeCheckout.findFirst({
             where: { customerUserId, ...(cancelled ? { returnId: id } : { sessionId: id }) },
         })
         if (!attempt) throw new AppError(404, 'NOT_FOUND', 'Checkout not found')
+        // Only query Stripe for a published checkout belonging to this customer.
+        // The normal booking lock and receipt validation also handle late webhook races.
+        if (refresh && !attempt.requestHash && (attempt.state === 'OPEN' || attempt.state === 'PROCESSING')) {
+            try {
+                const session = await getStripe().checkout.sessions.retrieve(attempt.sessionId, {}, stripeOptions)
+                if (session.id !== attempt.sessionId || session.metadata?.bookingId !== attempt.bookingId ||
+                    session.metadata.customerUserId !== customerUserId) return { status: 'unavailable' }
+                if (session.status === 'complete' || session.status === 'expired') {
+                    await this.processSession(session, session.status === 'expired'
+                        ? 'checkout.session.expired' : 'checkout.session.completed')
+                }
+            } catch {
+                console.error('Unable to refresh checkout status from Stripe')
+                return { status: 'processing' }
+            }
+            return this.checkoutStatus(customerUserId, id, false)
+        }
         if (attempt.state === 'PAID') {
             const payment = await prisma.payment.findFirst({
                 where: { stripeCheckoutSessionId: attempt.sessionId, bookingId: attempt.bookingId,
