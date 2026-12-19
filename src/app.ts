@@ -1,3 +1,4 @@
+import { portalAuth } from './routes/portalAuth.js'
 import cors from 'cors'
 import express from 'express'
 
@@ -12,6 +13,9 @@ if (process.env.TRUST_PROXY) {
     const hops = Number(process.env.TRUST_PROXY)
     app.set('trust proxy', Number.isNaN(hops) ? process.env.TRUST_PROXY : hops)
 }
+
+app.use('/api/admin-auth', portalAuth('admin'))
+app.use('/api/client-auth', portalAuth('client'))
 
 const origins = [
     process.env.CLIENT_ORIGIN ?? 'http://localhost:5173',
