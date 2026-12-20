@@ -160,5 +160,53 @@ if (process.send) {
             assert.equal((await booking()).paymentStatus, 'OVERPAID')
             await assert.rejects(pay(), { code: 'ALREADY_PAID' })
         })
+        await t.test('Tokyo USD 100 signed HTTP checkout and duplicate delivery', async () => {
+            const { default: app } = await import('../src/app.ts')
+            const server = app.listen(0, '127.0.0.1')
+            await once(server, 'listening')
+            try {
+                const id = randomUUID()
+                const title = 'QA Tokyo, Japan | 2 adults | 14-18 June 2027'
+                await prisma.user.create({ data: { id, preferredCurrency: 'PHP' } })
+                await prisma.quotation.create({ data: {
+                    id, number: id, title, customerName: 'QA', customerEmail: 'testing@aventurestravel.com',
+                    customerUserId: id, totalCents: 10000, subtotalCents: 10000,
+                    booking: { create: { id, title, totalCents: 10000, customerUserId: id } },
+                    shares: { create: { id, tokenHash: createHash('sha256').update(id).digest('hex'),
+                        expiresAt: new Date(Date.now()+86400000) } },
+                } })
+                await assert.rejects(checkout.createShareCheckoutSession(uid,id), {code:'FORBIDDEN'})
+                const start = () => checkout.createShareCheckoutSession(id,id)
+                const session = remote((await start()).sessionId)
+                assert.equal(session.metadata.preferredCurrency,'PHP')
+                assert.equal(session.amount_total,10000)
+                assert.equal(session.currency,'usd')
+                const body = JSON.stringify({ type:'checkout.session.completed',data:{object:{
+                    ...session,status:'complete',payment_status:'paid',payment_intent:'pi_'+randomUUID(),
+                }}})
+                const signature = stripe.webhooks.generateTestHeaderString({payload:body,secret:process.env.STRIPE_WEBHOOK_SECRET})
+                const post = sig => fetch('http://127.0.0.1:'+server.address().port+'/api/stripe/webhook',{
+                    method:'POST',body,headers:{'content-type':'application/json','stripe-signature':sig},
+                })
+                assert.equal((await post('invalid')).status,400)
+                const first = performance.now()
+                const result = await post(signature)
+                assert.equal(result.status,200)
+                assert.equal((await result.json()).handled,true)
+                console.log('Local first HTTP acknowledgment ms',Math.round(performance.now()-first))
+                assert.equal((await post(signature)).status,200)
+                const b = await prisma.booking.findUniqueOrThrow({where:{id}})
+                assert.equal(b.paymentStatus,'PAID')
+                assert.equal(b.paidCents,b.totalCents)
+                const rows = await prisma.payment.findMany({where:{bookingId:id},include:{financeEntry:true}})
+                assert.equal(rows.length,1)
+                assert.equal(rows[0].financeEntry.amountCents,10000)
+                assert.equal(rows[0].financeEntry.type,'INCOME')
+                assert.equal(await prisma.stripeCheckout.count({where:{bookingId:id,state:'PAID'}}),1)
+                assert.equal(await prisma.auditLog.count({where:{action:{startsWith:'payment.'},
+                    metadata:{path:['bookingId'],equals:id}}}),1)
+                await assert.rejects(start(),{code:'ALREADY_PAID'})
+            } finally { server.close() }
+        })
     })
 }

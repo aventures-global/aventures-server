@@ -1,6 +1,6 @@
 import type { NextFunction, Request, Response } from 'express'
 
-import { AppError, isAppError } from '../lib/errors.js'
+import { isAppError } from '../lib/errors.js'
 
 export function errorHandler(
     err: unknown,
@@ -15,7 +15,12 @@ export function errorHandler(
         return
     }
 
-    console.error(err)
+    // Parser and upstream errors can carry request bodies and credentials.
+    const route = _req.route?.path
+    console.error('INTERNAL_ERROR', {
+        method: _req.method,
+        route: typeof route === 'string' ? route : 'unmatched',
+    })
     res.status(500).json({
         error: { code: 'INTERNAL_ERROR', message: 'Internal server error' },
     })

@@ -138,7 +138,7 @@ export async function buildQuotationPdf(input: QuotationPdfInput): Promise<Buffe
     doc.fillColor(INK).font('Helvetica').fontSize(9)
     const detailLines = [
         `Issued: ${formatDate(input.issuedAt ?? new Date())}`,
-        `Valid until: ${formatDate(input.validUntil)}`,
+        ...(input.validUntil ? [`Valid until: ${formatDate(input.validUntil)}`] : []),
         `Currency: ${input.currency}`,
     ]
     let rightY = metaTop + 14
@@ -289,7 +289,7 @@ export async function buildQuotationPdf(input: QuotationPdfInput): Promise<Buffe
 
     y += 16
     const terms =
-        'Prices may change after the validity date. ' + quotationGuide
+        (input.validUntil ? 'Prices may change after the validity date. ' : '') + quotationGuide
     doc.font('Helvetica').fontSize(8)
     const termsHeight = doc.heightOfString(terms, { width: contentWidth, lineGap: 1.5 })
     ensureSpace(termsHeight + 4)

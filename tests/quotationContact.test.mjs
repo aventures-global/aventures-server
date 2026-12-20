@@ -14,6 +14,7 @@ test('both quotation email formats explain booking and payment', () => {
     const {text,html}=renderQuotationEmail({number:'QA',title:'Tokyo',customerName:'QA',businessName:'AVENtures',siteUrl:'https://example.invalid',shareUrl:'https://example.invalid/quote',totalFormatted:'USD 100'})
     for (const body of [text,html]) {
         assert.ok(body.includes(quotationGuide))
+        assert.doesNotMatch(body, /validity date|valid until/i)
         assert.ok(!body.includes('${'))
     }
 })
